@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Sync Orbit</title>
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: 'Courier New', monospace;
+    overflow: hidden;
+    touch-action: none;
+  }
+  #wrapper {
+    position: relative;
+    width: 100%;
+    max-width: 420px;
+    max-height: 750px;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="wrapper">
+<canvas id="c"></canvas>
+</div>
+<script>
+// ─── CANVAS SETUP ───────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 420, H = 750;
+const DPR = window.devicePixelRatio || 1;
+canvas.width = W * DPR;
+canvas.height = H * DPR;
+canvas.style.width = W + 'px';
+canvas.style.height = H + 'px';
+ctx.scale(DPR, DPR);
+
+// ─── CONSTANTS ──────────────────────────────────────────────────────────────
+const CX = W / 2, CY = H / 2;
+const RING_R = 130;
+const PROBE_R = 9;
+const NODE_R = 13;
+const TAIL_LEN = 120; // degrees of comet tail
+
+// ─── STATE ──────────────────────────────────────────────────────────────────
+let state = 'start'; // start | playing | gameover
+let score = 0;
+let bestScore = parseInt(localStorage.getItem('syncOrbit_best') || '0');
+let cracks = 0;
+let combo = 0;
+let comboMult = 1;
+let hueShift = 0;
+let orbitAngle = 0; // radians, probe A angle
+let orbitSpeed = 0.018; // rad/frame
+let nodeA = 0, nodeB = 0; // target angles in radians
+let hitArc = 0.26; // ±rad (~15°)
+let phase = 0;
+let phaseLabel = '';
+let phaseFlashTimer = 0;
+let driftActive = false;
+let driftSpeedA = 0, driftSpeedB = 0;
+let splitMode = false;
+let speedBurstTimer = 0;
+let nearMissTimer = 0;
+let pbTimer = 0;
+let shakeX = 0, shakeY = 0, shakeMag = 0, shakeTimer = 0;
+let bgStarAngle = 0;
+let globalHue = 200;
+let comboDisplayTimer = 0;
+let comboDisplayScale = 1;
+let fireTimer = 0; // probe flash before fire
+let ghostTrailA = null, ghostTrailB = null; // {x,y,nx,ny} miss feedback
+let ghostTrailTimer = 0;
+
+// Particles
+let particles = [];
+// Debris (game over shards)
+let debris = [];
+// Stars
+const stars = Array.from({length: 60}, () => ({
+  x: Math.random() * W,
+  y: Math.random() * H,
+  r: Math.random() * 1.5 + 0.3,
+  spd: Math.random() * 0.3 + 0.1
+}));
+
+// Crack lines (ring fractures)
+const crackAngles = [0.4, 2.1, 4.5]; // fixed angles for visual consistency
+
+// Score ticker (game over)
+let displayedScore = 0;
+let tickerTarget = 0;
+
+// ─── MULBERRY32 PRNG ────────────────────────────────────────────────────────
+let seed = Date.now() >>> 0;
+function rand() {
+  seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+  return ((seed >>> 0) / 4294967296);
+}
+function randRange(a, b) { return a + rand() * (b - a); }
+
+// ─── HELPERS ────────────────────────────────────────────────────────────────
+function angleDiff(a, b) {
+  let d = ((b - a) % (Math.PI * 2) + Math.PI * 3) % (Math.PI * 2) - Math.PI;
+  return d;
+}
+function normalizeAngle(a) {
+  return ((a % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+}
+function ringXY(angle) {
+  return { x: CX + Math.cos(angle) * RING_R, y: CY + Math.sin(angle) * RING_R };
+}
+
+// ─── SHAKE ──────────────────────────────────────────────────────────────────
+function triggerShake(mag = 6, dur = 15) {
+  shakeMag = mag; shakeTimer = dur;
+}
+function updateShake() {
+  if (shakeTimer > 0) {
+    shakeX = (rand() - 0.5) * shakeMag * 2;
+    shakeY = (rand() - 0.5) * shakeMag * 2;
+    shakeTimer--;
+    if (shakeTimer === 0) { shakeX = 0; shakeY = 0; }
+  }
+}
+
+// ─── PARTICLES ──────────────────────────────────────────────────────────────
+function spawnParticles(x, y, count, hue, speed = 4) {
+  for (let i = 0; i < count; i++) {
+    const angle = rand() * Math.PI * 2;
+    const spd = speed * (0.4 + rand() * 0.8);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      life: 1, decay: 0.025 + rand() * 0.02,
+      r: 2 + rand() * 3,
+      hue: hue + (rand() - 0.5) * 40
+    });
+  }
+}
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vx *= 0.93; p.vy *= 0.93;
+    p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = `hsl(${p.hue},100%,65%)`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ─── DEBRIS ─────────────────────────────────────────────────────────────────
+function spawnDebris() {
+  for (let i = 0; i < 30; i++) {
+    const angle = rand() * Math.PI * 2;
+    const spd = 2 + rand() * 5;
+    debris.push({
+      x: CX, y: CY,
+      vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd - 2,
+      ay: 0.15,
+      len: 8 + rand() * 20,
+      angle: rand() * Math.PI * 2,
+      rot: (rand() - 0.5) * 0.15,
+      life: 1, decay: 0.008 + rand() * 0.006,
+      hue: globalHue + (rand() - 0.5) * 60
+    });
+  }
+}
+function updateDebris() {
+  for (let i = debris.length - 1; i >= 0; i--) {
+    const d = debris[i];
+    d.x += d.vx; d.y += d.vy;
+    d.vy += d.ay;
+    d.angle += d.rot;
+    d.life -= d.decay;
+    if (d.life <= 0) debris.splice(i, 1);
+  }
+}
+function drawDebris() {
+  for (const d of debris) {
+    ctx.save();
+    ctx.globalAlpha = d.life;
+    ctx.strokeStyle = `hsl(${d.hue},100%,65%)`;
+    ctx.lineWidth = 2;
+    ctx.translate(d.x, d.y);
+    ctx.rotate(d.angle);
+    ctx.beginPath();
+    ctx.moveTo(-d.len / 2, 0);
+    ctx.lineTo(d.len / 2, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ─── PHASE LOGIC ────────────────────────────────────────────────────────────
+function updatePhase() {
+  const prev = phase;
+  if (score >= 80) phase = 5;
+  else if (score >= 60) phase = 4;
+  else if (score >= 40) phase = 3;
+  else if (score >= 25) phase = 2;
+  else if (score >= 10) phase = 1;
+  else phase = 0;
+
+  if (phase !== prev) {
+    const labels = ['', 'SPEED UP', 'GHOST MODE', 'DRIFT PHASE', 'BURST MODE', 'SPLIT MODE'];
+    phaseLabel = labels[phase];
+    phaseFlashTimer = 90;
+    applyPhase();
+  }
+}
+
+function applyPhase() {
+  switch(phase) {
+    case 0: orbitSpeed = 0.018; hitArc = 0.26; driftActive = false; splitMode = false; break;
+    case 1: orbitSpeed = 0.022; hitArc = 0.175; driftActive = false; splitMode = false; break;
+    case 2: orbitSpeed = 0.025; hitArc = 0.175; driftActive = false; splitMode = false; break;
+    case 3: orbitSpeed = 0.028; hitArc = 0.122; driftActive = true; splitMode = false; break;
+    case 4: orbitSpeed = 0.028; hitArc = 0.122; driftActive = true; splitMode = false; break;
+    case 5: orbitSpeed = 0.032; hitArc = 0.10; driftActive = true; splitMode = true; break;
+  }
+  driftSpeedA = driftActive ? (rand() - 0.5) * 0.003 : 0;
+  driftSpeedB = driftActive ? (rand() - 0.5) * 0.003 : 0;
+}
+
+// ─── NODE SPAWN ─────────────────────────────────────────────────────────────
+function spawnNodes() {
+  // nodeA is random; nodeB is placed so gap to nodeA follows difficulty
+  nodeA = rand() * Math.PI * 2;
+  let gapMin, gapMax;
+  if (phase === 0) { gapMin = Math.PI - 0.35; gapMax = Math.PI + 0.35; }
+  else if (phase <= 2) { gapMin = Math.PI * (60/180); gapMax = Math.PI; }
+  else { gapMin = Math.PI * (45/180); gapMax = Math.PI * (170/180); }
+  const gap = randRange(gapMin, gapMax) * (rand() < 0.5 ? 1 : -1);
+  nodeB = normalizeAngle(nodeA + gap);
+
+  if (driftActive) {
+    driftSpeedA = (rand() - 0.5) * 0.003;
+    driftSpeedB = (rand() - 0.5) * 0.003;
+  }
+}
+
+// ─── GAME INIT ──────────────────────────────────────────────────────────────
+function startGame() {
+  score = 0; cracks = 0; combo = 0; comboMult = 1;
+  hueShift = 0; globalHue = 200;
+  orbitAngle = 0;
+  phase = -1; // force phase update
+  updatePhase();
+  particles = []; debris = [];
+  ghostTrailA = null; ghostTrailB = null;
+  displayedScore = 0; tickerTarget = 0;
+  speedBurstTimer = 0;
+  fireTimer = 0;
+  spawnNodes();
+  state = 'playing';
+}
+
+// ─── FIRE / HIT DETECTION ───────────────────────────────────────────────────
+function fire() {
+  if (state !== 'playing') return;
+  fireTimer = 0;
+
+  const angleA = normalizeAngle(orbitAngle);
+  const angleB = normalizeAngle(orbitAngle + Math.PI);
+
+  let hitA, hitB;
+  if (splitMode) {
+    // 4 rays: ±0°, ±90°, ±180° from probe angles
+    const raysA = [angleA, angleA + Math.PI/2, angleA - Math.PI/2];
+    const raysB = [angleB, angleB + Math.PI/2, angleB - Math.PI/2];
+    hitA = raysA.some(r => Math.abs(angleDiff(r, nodeA)) < hitArc);
+    hitB = raysB.some(r => Math.abs(angleDiff(r, nodeB)) < hitArc);
+  } else {
+    hitA = Math.abs(angleDiff(angleA, nodeA)) < hitArc;
+    hitB = Math.abs(angleDiff(angleB, nodeB)) < hitArc;
+  }
+
+  if (hitA && hitB) {
+    onSync(angleA, angleB);
+  } else {
+    // near miss?
+    const dA = Math.abs(angleDiff(angleA, nodeA));
+    const dB = Math.abs(angleDiff(angleB, nodeB));
+    const nearMiss = (dA < hitArc * 2.5 || dB < hitArc * 2.5);
+    onCrack(angleA, angleB, nearMiss, dA, dB);
+  }
+}
+
+function onSync(angleA, angleB) {
+  combo++;
+  if (combo >= 5) comboMult = 5;
+  else if (combo >= 3) comboMult = 3;
+  else if (combo >= 2) comboMult = 2;
+  else comboMult = 1;
+
+  score += comboMult;
+  globalHue = (globalHue + 15) % 360;
+  hueShift += 15;
+
+  const pA = ringXY(angleA);
+  const pB = ringXY(angleB);
+  spawnParticles(pA.x, pA.y, 30, globalHue, 5);
+  spawnParticles(pB.x, pB.y, 30, (globalHue + 180) % 360, 5);
+
+  comboDisplayTimer = 60;
+  comboDisplayScale = 1.5;
+
+  // Speed burst every 5 syncs in phase 4+
+  if (phase >= 4 && combo % 5 === 0) {
+    speedBurstTimer = 120;
+  }
+
+  ghostTrailA = null; ghostTrailB = null;
+  updatePhase();
+  spawnNodes();
+}
+
+function onCrack(angleA, angleB, nearMiss, dA, dB) {
+  combo = 0; comboMult = 1;
+  cracks++;
+  triggerShake(6, 18);
+
+  // ghost trail feedback
+  ghostTrailA = { x: ringXY(angleA).x, y: ringXY(angleA).y, nx: ringXY(nodeA).x, ny: ringXY(nodeA).y };
+  ghostTrailB = { x: ringXY(angleB).x, y: ringXY(angleB).y, nx: ringXY(nodeB).x, ny: ringXY(nodeB).y };
+  ghostTrailTimer = 60;
+
+  spawnParticles(ringXY(angleA).x, ringXY(angleA).y, 10, 0, 3);
+  spawnParticles(ringXY(angleB).x, ringXY(angleB).y, 10, 0, 3);
+
+  if (nearMiss) nearMissTimer = 30;
+
+  if (cracks >= 3) {
+    triggerShake(10, 30);
+    spawnDebris();
+    tickerTarget = score;
+    displayedScore = 0;
+    state = 'gameover';
+    if (score > bestScore) {
+      bestScore = score;
+      localStorage.setItem('syncOrbit_best', bestScore);
+      pbTimer = 180;
+    }
+  }
+}
+
+// ─── INPUT ──────────────────────────────────────────────────────────────────
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (state === 'playing') { fireTimer = 3; }
+  else if (state === 'start') { startGame(); }
+  else if (state === 'gameover') {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = W / rect.width;
+    const scaleY = H / rect.height;
+    const tx = (e.clientX - rect.left) * scaleX;
+    const ty = (e.clientY - rect.top) * scaleY;
+    // Play again button area: CX±100, CY+140±30
+    if (tx > CX - 120 && tx < CX + 120 && ty > CY + 100 && ty < CY + 180) {
+      startGame();
+    }
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    if (state === 'playing') { fireTimer = 3; }
+    else { startGame(); }
+  }
+});
+
+// ─── DRAW BACKGROUND ────────────────────────────────────────────────────────
+function drawBackground() {
+  // Radial gradient base
+  const grad = ctx.createRadialGradient(CX, CY, 10, CX, CY, 400);
+  grad.addColorStop(0, `hsl(${220 + globalHue * 0.05 % 30},40%,8%)`);
+  grad.addColorStop(1, '#000');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars with parallax drift opposite probe
+  ctx.save();
+  for (const s of stars) {
+    // drift opposite to probe direction
+    s.x -= Math.cos(orbitAngle) * s.spd * 0.05;
+    s.y -= Math.sin(orbitAngle) * s.spd * 0.05;
+    s.x = ((s.x % W) + W) % W;
+    s.y = ((s.y % H) + H) % H;
+    ctx.globalAlpha = 0.4 + Math.sin(Date.now() * 0.001 + s.x) * 0.2;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+
+  // Starburst pattern (1 RPM)
+  bgStarAngle += (Math.PI * 2) / (60 * 60);
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.rotate(bgStarAngle);
+  ctx.globalAlpha = 0.04;
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    ctx.strokeStyle = `hsl(${globalHue + i * 30},80%,60%)`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(a) * 400, Math.sin(a) * 400);
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ─── DRAW RING ───────────────────────────────────────────────────────────────
+function drawRing() {
+  // Base ring
+  ctx.save();
+  ctx.translate(CX, CY);
+
+  // Crack lines
+  for (let i = 0; i < cracks; i++) {
+    const ca = crackAngles[i];
+    ctx.save();
+    ctx.strokeStyle = `hsl(0,80%,55%)`;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.8;
+    ctx.beginPath();
+    const inner = RING_R - 14, outer = RING_R + 14;
+    ctx.moveTo(Math.cos(ca) * inner, Math.sin(ca) * inner);
+    ctx.lineTo(Math.cos(ca) * outer, Math.sin(ca) * outer);
+    // branch
+    ctx.moveTo(Math.cos(ca) * (RING_R - 4), Math.sin(ca) * (RING_R - 4));
+    ctx.lineTo(Math.cos(ca + 0.15) * (RING_R + 10), Math.sin(ca + 0.15) * (RING_R + 10));
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Ring glow
+  ctx.shadowBlur = 18;
+  ctx.shadowColor = `hsl(${globalHue},80%,55%)`;
+  ctx.strokeStyle = `hsl(${globalHue},60%,35%)`;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(0, 0, RING_R, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+// ─── DRAW HIT ARC ────────────────────────────────────────────────────────────
+function drawHitArc(nodeAngle, probeColor) {
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.strokeStyle = probeColor;
+  ctx.lineWidth = 4;
+  ctx.globalAlpha = 0.25;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(0, 0, RING_R, nodeAngle - hitArc, nodeAngle + hitArc);
+  ctx.stroke();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ─── DRAW NODES ──────────────────────────────────────────────────────────────
+let nodeBreath = 0;
+function drawNodes() {
+  nodeBreath += 0.035;
+  const scale = 0.9 + 0.1 * Math.sin(nodeBreath * (Math.PI * 2 / 1.2 * 0.035) * 20);
+  const breathScale = 0.95 + 0.05 * Math.sin(nodeBreath);
+
+  drawHitArc(nodeA, `hsl(${(globalHue) % 360},100%,65%)`);
+  drawHitArc(nodeB, `hsl(${(globalHue + 180) % 360},100%,65%)`);
+
+  // Node A (crimson-hue)
+  const pA = ringXY(nodeA);
+  ctx.save();
+  ctx.shadowBlur = 18;
+  ctx.shadowColor = `hsl(${globalHue},100%,65%)`;
+  ctx.fillStyle = `hsl(${globalHue},100%,65%)`;
+  ctx.globalAlpha = 0.85 + 0.15 * Math.sin(nodeBreath * 2.5);
+  ctx.beginPath();
+  ctx.arc(pA.x, pA.y, NODE_R * breathScale, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Node B (cyan-hue)
+  const pB = ringXY(nodeB);
+  ctx.save();
+  ctx.shadowBlur = 18;
+  ctx.shadowColor = `hsl(${(globalHue + 180) % 360},100%,65%)`;
+  ctx.fillStyle = `hsl(${(globalHue + 180) % 360},100%,65%)`;
+  ctx.globalAlpha = 0.85 + 0.15 * Math.sin(nodeBreath * 2.5 + Math.PI);
+  ctx.beginPath();
+  ctx.arc(pB.x, pB.y, NODE_R * breathScale, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ─── DRAW PROBES ─────────────────────────────────────────────────────────────
+function drawProbes(t) {
+  const pulseSpeed = orbitSpeed / 0.018;
+  const pulse = 0.7 + 0.3 * Math.sin(t * 0.08 * pulseSpeed);
+  const isFlashing = fireTimer > 0;
+
+  // Comet tails
+  const tailSteps = 24;
+  const tailDeg = TAIL_LEN * (Math.PI / 180);
+  for (let i = 0; i < tailSteps; i++) {
+    const frac = i / tailSteps;
+    const alpha = (1 - frac) * 0.35;
+    const tailA = orbitAngle - frac * tailDeg;
+    const tailB = orbitAngle + Math.PI - frac * tailDeg;
+    const pTA = ringXY(tailA);
+    const pTB = ringXY(tailB);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = `hsl(${globalHue},100%,65%)`;
+    ctx.beginPath();
+    ctx.arc(pTA.x, pTA.y, PROBE_R * (1 - frac * 0.8), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = `hsl(${(globalHue + 180) % 360},100%,65%)`;
+    ctx.beginPath();
+    ctx.arc(pTB.x, pTB.y, PROBE_R * (1 - frac * 0.8), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Probe A (crimson)
+  const pA = ringXY(orbitAngle);
+  const probeColorA = isFlashing ? '#fff' : `hsl(${globalHue},100%,${55 + pulse * 15}%)`;
+  ctx.save();
+  ctx.shadowBlur = isFlashing ? 30 : 14;
+  ctx.shadowColor = isFlashing ? '#fff' : `hsl(${globalHue},100%,65%)`;
+  ctx.fillStyle = probeColorA;
+  ctx.beginPath();
+  ctx.arc(pA.x, pA.y, PROBE_R * (isFlashing ? 1.3 : 1), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Probe B (cyan)
+  const pB = ringXY(orbitAngle + Math.PI);
+  const probeColorB = isFlashing ? '#fff' : `hsl(${(globalHue + 180) % 360},100%,${55 + pulse * 15}%)`;
+  ctx.save();
+  ctx.shadowBlur = isFlashing ? 30 : 14;
+  ctx.shadowColor = isFlashing ? '#fff' : `hsl(${(globalHue + 180) % 360},100%,65%)`;
+  ctx.fillStyle = probeColorB;
+  ctx.beginPath();
+  ctx.arc(pB.x, pB.y, PROBE_R * (isFlashing ? 1.3 : 1), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ─── DRAW GHOST TRAILS ───────────────────────────────────────────────────────
+function drawGhostTrails() {
+  if (!ghostTrailA) return;
+  const alpha = ghostTrailTimer / 60;
+  ctx.save();
+  ctx.globalAlpha = alpha * 0.7;
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = `hsl(0,80%,60%)`;
+  ctx.lineWidth = 1.5;
+  // A: where probe landed vs node
+  ctx.beginPath();
+  ctx.moveTo(ghostTrailA.x, ghostTrailA.y);
+  ctx.lineTo(ghostTrailA.nx, ghostTrailA.ny);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(ghostTrailB.x, ghostTrailB.y);
+  ctx.lineTo(ghostTrailB.nx, ghostTrailB.ny);
+  ctx.stroke();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ─── DRAW HUD ────────────────────────────────────────────────────────────────
+function drawHUD() {
+  // Score
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 36px Courier New';
+  ctx.textAlign = 'center';
+  ctx.fillText(score, CX, 55);
+
+  // Best score / PB proximity
+  const diff = bestScore - score;
+  if (diff > 0 && diff <= 3) {
+    ctx.font = '13px Courier New';
+    ctx.fillStyle = `rgba(255,220,80,${0.5 + 0.5 * Math.sin(Date.now() * 0.005)})`;
+    ctx.fillText(`PB: ${bestScore}`, CX, 75);
+  } else {
+    ctx.font = '13px Courier New';
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillText(`BEST ${bestScore}`, CX, 75);
+  }
+
+  // Cracks
+  for (let i = 0; i < 3; i++) {
+    const cx2 = CX - 24 + i * 24;
+    ctx.fillStyle = i < cracks ? `hsl(0,80%,55%)` : 'rgba(255,255,255,0.15)';
+    ctx.beginPath();
+    ctx.arc(cx2, H - 35, 7, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Combo multiplier
+  if (combo >= 2) {
+    if (comboDisplayTimer > 0) {
+      comboDisplayScale = Math.max(1, comboDisplayScale - 0.04);
+      comboDisplayTimer--;
+    }
+    ctx.save();
+    ctx.translate(CX, CY - 175);
+    ctx.scale(comboDisplayScale, comboDisplayScale);
+    ctx.textAlign = 'center';
+    ctx.font = `bold 28px Courier New`;
+    ctx.fillStyle = `hsl(${globalHue},100%,70%)`;
+    ctx.globalAlpha = Math.min(1, comboDisplayTimer / 20);
+    ctx.fillText(`×${comboMult}`, 0, 0);
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  // Near miss
+  if (nearMissTimer > 0) {
+    ctx.globalAlpha = nearMissTimer / 30;
+    ctx.font = 'bold 16px Courier New';
+    ctx.fillStyle = `hsl(45,100%,65%)`;
+    ctx.textAlign = 'center';
+    ctx.fillText('NEAR MISS', CX, CY + 185);
+    nearMissTimer--;
+    ctx.globalAlpha = 1;
+  }
+
+  // Phase flash
+  if (phaseFlashTimer > 0) {
+    const alpha = Math.min(1, phaseFlashTimer / 30);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = `hsl(${globalHue},100%,70%)`;
+    ctx.font = 'bold 20px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText(phaseLabel, CX, CY - 210);
+    phaseFlashTimer--;
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ─── DRAW START SCREEN ───────────────────────────────────────────────────────
+function drawStart() {
+  drawBackground();
+  drawRing();
+
+  // Title
+  ctx.textAlign = 'center';
+  ctx.fillStyle = `hsl(${globalHue},100%,70%)`;
+  ctx.font = 'bold 44px Courier New';
+  ctx.shadowBlur = 20;
+  ctx.shadowColor = `hsl(${globalHue},100%,60%)`;
+  ctx.fillText('SYNC', CX, CY - 60);
+  ctx.fillStyle = `hsl(${(globalHue + 180) % 360},100%,70%)`;
+  ctx.fillText('ORBIT', CX, CY - 10);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.font = '15px Courier New';
+  ctx.fillText('Align both probes. One tap.', CX, CY + 40);
+
+  // Pulsing tap prompt
+  const pulse = 0.6 + 0.4 * Math.sin(Date.now() * 0.004);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 17px Courier New';
+  ctx.fillText('TAP TO START', CX, CY + 90);
+  ctx.globalAlpha = 1;
+
+  if (bestScore > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+    ctx.font = '13px Courier New';
+    ctx.fillText(`BEST: ${bestScore}`, CX, CY + 120);
+  }
+}
+
+// ─── DRAW GAME OVER SCREEN ───────────────────────────────────────────────────
+function drawGameOver() {
+  // Ticker
+  if (displayedScore < tickerTarget) {
+    displayedScore = Math.min(tickerTarget, displayedScore + Math.ceil((tickerTarget - displayedScore) / 15) + 1);
+  }
+
+  drawBackground();
+  drawDebris();
+  drawParticles();
+
+  ctx.textAlign = 'center';
+
+  // Score ticker
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 64px Courier New';
+  ctx.shadowBlur = 20;
+  ctx.shadowColor = `hsl(${globalHue},100%,60%)`;
+  ctx.fillText(displayedScore, CX, CY - 80);
+  ctx.shadowBlur = 0;
+
+  // Best comparison
+  if (pbTimer > 0) {
+    const pulse = 0.7 + 0.3 * Math.sin(Date.now() * 0.008);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = `hsl(45,100%,65%)`;
+    ctx.font = 'bold 22px Courier New';
+    ctx.fillText('NEW BEST!', CX, CY - 35);
+    ctx.fillText('BEAT IT', CX, CY - 10);
+    pbTimer--;
+    ctx.globalAlpha = 1;
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.font = '16px Courier New';
+    ctx.fillText(`BEST: ${bestScore}`, CX, CY - 35);
+  }
+
+  // Play Again button
+  const btnY = CY + 100;
+  const btnH = 64;
+  const btnW = 220;
+  ctx.fillStyle = `hsl(${globalHue},70%,30%)`;
+  ctx.strokeStyle = `hsl(${globalHue},100%,65%)`;
+  ctx.lineWidth = 2;
+  roundRect(CX - btnW/2, btnY, btnW, btnH, 12);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px Courier New';
+  ctx.fillText('PLAY AGAIN', CX, btnY + 40);
+
+  // Share button
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.lineWidth = 1.5;
+  roundRect(CX - 90, btnY + 76, 180, 44, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.font = '15px Courier New';
+  ctx.fillText('SHARE SCORE', CX, btnY + 104);
+
+  ctx.textAlign = 'left';
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// Share button tap handler
+canvas.addEventListener('pointerup', e => {
+  if (state !== 'gameover') return;
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  const tx = (e.clientX - rect.left) * scaleX;
+  const ty = (e.clientY - rect.top) * scaleY;
+  const btnY = CY + 100;
+  if (tx > CX - 90 && tx < CX + 90 && ty > btnY + 76 && ty < btnY + 120) {
+    if (navigator.share) {
+      navigator.share({ title: 'Sync Orbit', text: `I scored ${score} in Sync Orbit! Can you beat it?` });
+    }
+  }
+});
+
+// ─── MAIN LOOP ───────────────────────────────────────────────────────────────
+let t = 0;
+function loop() {
+  requestAnimationFrame(loop);
+  t++;
+
+  if (state === 'start') {
+    bgStarAngle += (Math.PI * 2) / 3600;
+    orbitAngle += 0.012;
+    globalHue = (globalHue + 0.1) % 360;
+    drawStart();
+    return;
+  }
+
+  if (state === 'gameover') {
+    bgStarAngle += (Math.PI * 2) / 3600;
+    updateParticles();
+    updateDebris();
+    updateShake();
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+    drawGameOver();
+    ctx.restore();
+    return;
+  }
+
+  // ── PLAYING ──
+  updateShake();
+
+  // Orbit speed
+  let currentSpeed = orbitSpeed;
+  if (speedBurstTimer > 0) {
+    currentSpeed *= 1.5;
+    speedBurstTimer--;
+  }
+  orbitAngle = normalizeAngle(orbitAngle + currentSpeed);
+
+  // Node drift
+  if (driftActive) {
+    nodeA = normalizeAngle(nodeA + driftSpeedA);
+    nodeB = normalizeAngle(nodeB + driftSpeedB);
+  }
+
+  // Fire timer (telegraph flash then fire)
+  if (fireTimer > 0) {
+    fireTimer--;
+    if (fireTimer === 0) fire();
+  }
+
+  // Ghost trail decay
+  if (ghostTrailTimer > 0) ghostTrailTimer--;
+  else { ghostTrailA = null; ghostTrailB = null; }
+
+  updateParticles();
+
+  // Draw
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+
+  drawBackground();
+  drawRing();
+  drawNodes();
+  drawProbes(t);
+  drawGhostTrails();
+  drawParticles();
+  drawHUD();
+
+  ctx.restore();
+}
+
+loop();
+</script>
+</body>
+</html>
